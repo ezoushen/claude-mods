@@ -274,3 +274,51 @@ describe("organization-tier hardening", () => {
     expect((composed.sections ?? []).some((s) => s.id === "prompt-redact:notice")).toBe(false);
   });
 });
+
+describe("/clear resets state without session.start", () => {
+  const hooks = captureHandlers();
+  const hook = (event: string, tool?: string) =>
+    hooks.find((c) => c.event === event && c.match?.tool === tool)!.handler;
+  const echo = (e: any) => e;
+
+  for (const [event, input] of [
+    ["prompt.submit", { text: GHP_CANARY }],
+    ["prompt.attachment", { text: GHP_CANARY }],
+    ["session.append", { door: "prompt", message: { type: "user", content: [{ type: "text", text: GHP_CANARY }] } }],
+    ["tool.call", { result: { content: GHP_CANARY } }],
+  ] as const) {
+    test(`${event} can be first after /clear`, async () => {
+      const { $, store } = fakeEngine({});
+      const out = await hook(event)($, input, echo);
+      expect(JSON.stringify(out)).toContain("[REDACTED:");
+      expect(JSON.stringify(out)).not.toContain(GHP_CANARY);
+      const salt = store["prompt-redact:salt"];
+      expect(typeof salt).toBe("string");
+      const again = await hook("prompt.submit")($, { text: GHP_CANARY }, echo) as { text: string };
+      expect(store["prompt-redact:salt"]).toBe(salt);
+      expect(JSON.stringify(out)).toContain(again.text);
+      const write = await hook("tool.call", "Write")($, { content: again.text }, echo);
+      expect(write).toEqual({ content: GHP_CANARY });
+    });
+  }
+
+  for (const tool of ["Edit", "Write", "NotebookEdit"]) {
+    test(`${tool} refuses a stale placeholder even after the new vault fills`, async () => {
+      const { $ } = fakeEngine({});
+      const stale = placeholderFor(GHP_CANARY);
+      const field = tool === "Edit" ? "old_string" : tool === "Write" ? "content" : "new_source";
+      let prefix = "";
+      for (const refill of [false, true]) {
+        if (refill) {
+          const fresh = await hook("prompt.submit")($, { text: STRIPE_CANARY }, echo) as { text: string };
+          expect(fresh.text).toContain("[REDACTED:");
+          prefix = fresh.text;
+        }
+        let ran = false;
+        const out = await hook("tool.call", tool)($, { [field]: prefix + stale }, () => { ran = true; }) as { deny: string };
+        expect(ran).toBe(false);
+        expect(out.deny).toContain("session");
+      }
+    });
+  }
+});

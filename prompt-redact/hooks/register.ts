@@ -542,15 +542,24 @@ type Cfg = {
   readonly disabledRules: readonly string[];
 };
 
+// /clear can discard $.state without another session.start.
+async function ensureSalt($: any): Promise<string> {
+  const existing = await getSalt($);
+  if (existing) return existing;
+  const salt = newSalt();
+  await setSalt($, salt);
+  return salt;
+}
+
 async function posture($: any, cfg: Cfg): Promise<{ enabled: boolean; tier: Tier; salt: string }> {
-  const salt = (await getSalt($)) ?? "";
+  const salt = await ensureSalt($);
   const enabled = (await getEnabled($)) ?? cfg.enabled;
   const tier = (await getTier($)) ?? cfg.tier;
   return { enabled, tier, salt };
 }
 
 async function initialized($: any, cfg: Cfg): Promise<void> {
-  if (!(await getSalt($))) await setSalt($, newSalt());
+  await ensureSalt($);
   if ((await getEnabled($)) === undefined) await setEnabled($, cfg.enabled);
   if (!(await getTier($))) await setTier($, cfg.tier);
   await setVault($, await getVault($));
@@ -568,7 +577,7 @@ async function scrubText(
   sourcing: Sourcing,
 ): Promise<{ enabled: boolean; text: string; hits: readonly ScrubHit[] }> {
   const { enabled, tier, salt } = await posture($, cfg);
-  if (!enabled || !salt) return { enabled: false, text, hits: [] as const };
+  if (!enabled) return { enabled: false, text, hits: [] as const };
   const result = scrub(text, await optionsFor($, salt, tier, cfg.minEntropy, cfg.budgetMs, cfg.disabledRules, sourcing));
   return { enabled: true, text: result.text, hits: result.hits };
 }
@@ -725,7 +734,7 @@ export function register(on: any, options: Record<string, unknown>): void {
     await markObserved($, "session.append");
     try {
       const { enabled, tier, salt } = await posture($, cfg);
-      if (!enabled || !salt) return next(e);
+      if (!enabled) return next(e);
       const result = scrubMessage(
         e.message,
         await optionsFor($, salt, tier, cfg.minEntropy, cfg.budgetMs, cfg.disabledRules, sourcingFor(next, String(e.door ?? "") === "prompt")),
@@ -762,7 +771,7 @@ export function register(on: any, options: Record<string, unknown>): void {
       const { enabled, tier, salt } = await posture($, cfg);
       const got = (await next(e)) as { text: string | null } | undefined;
       const text = got?.text ?? e.text;
-      if (!enabled || !salt || typeof text !== "string") {
+      if (!enabled || typeof text !== "string") {
         return got ?? { text: typeof text === "string" ? text : null };
       }
       if (text === "") return { text };
@@ -841,7 +850,6 @@ export function register(on: any, options: Record<string, unknown>): void {
       const { enabled } = await posture($, cfg);
       if (!enabled) return next(e);
       const vault = await getVault($);
-      if (Object.keys(vault).length === 0) return next(e);
       const rewritten: Record<string, unknown> = {};
       let restored = 0;
       for (const [key, value] of Object.entries(e as Record<string, unknown>)) {
@@ -855,8 +863,13 @@ export function register(on: any, options: Record<string, unknown>): void {
           continue;
         }
         // Count what is about to be restored, before restoring it.
-        restored += placeholdersIn(parsed);
-        rewritten[key] = rehydrate(parsed, vault);
+        const count = placeholdersIn(parsed);
+        const valueForTool = rehydrate(parsed, vault);
+        if (count && placeholdersIn(valueForTool)) {
+          return { deny: `prompt-redact: ${tool} contains a placeholder unavailable in this session. Re-read the source to get a current placeholder before retrying.` };
+        }
+        restored += count;
+        rewritten[key] = valueForTool;
       }
       if (restored > 0) await setRestored($, (await getRestored($)) + restored);
       return next(rewritten);
@@ -1033,7 +1046,7 @@ export function register(on: any, options: Record<string, unknown>): void {
     await markObserved($, "tool.call");
     const answer = await next(e);
     const { enabled, tier, salt } = await posture($, cfg);
-    if (!enabled || !salt) return answer;
+    if (!enabled) return answer;
     if (!answer || typeof answer !== "object" || !("result" in (answer as Record<string, unknown>))) {
       return answer;
     }

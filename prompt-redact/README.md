@@ -43,6 +43,11 @@ Or try it for one session without installing: `claude --plugin-dir ./prompt-reda
   `NotebookEdit` arguments, so an edit to a line holding a real key still matches
   the file on disk. `Bash` never receives a real value.
 
+After `/clear`, scanning resumes with the configured defaults and a fresh salt.
+The vault stays in session memory only. While redaction is enabled, Edit, Write
+and NotebookEdit refuse calls containing a placeholder the current vault cannot
+restore. Re-read the original file to get a new placeholder.
+
 A one-line band above the prompt shows what it has hidden, by label and count —
 never a value.
 
